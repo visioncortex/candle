@@ -218,8 +218,46 @@ impl CpuBF16 for CurrentCpuBF16 {
     }
 }
 
+/// `vec_dot_f32` on 512-bit registers. Each half of a register is one of the
+/// AVX2 path's four accumulators (elements 32n + 8j + lane), products are
+/// rounded before they are added, and the halves are reduced in that path's
+/// order, so the result is bit-identical to it.
+#[target_feature(enable = "avx512f,avx2")]
+unsafe fn vec_dot_f32_avx512(a_row: *const f32, b_row: *const f32, c: *mut f32, k: usize) {
+    let mut z0 = _mm512_setzero_ps();
+    let mut z1 = _mm512_setzero_ps();
+    let mut i = 0;
+    while i + STEP <= k {
+        let p0 = _mm512_mul_ps(_mm512_loadu_ps(a_row.add(i)), _mm512_loadu_ps(b_row.add(i)));
+        let p1 = _mm512_mul_ps(
+            _mm512_loadu_ps(a_row.add(i + 16)),
+            _mm512_loadu_ps(b_row.add(i + 16)),
+        );
+        z0 = _mm512_add_ps(z0, p0);
+        z1 = _mm512_add_ps(z1, p1);
+        i += STEP;
+    }
+    let half = |z: __m512| {
+        _mm256_add_ps(
+            _mm512_castps512_ps256(z),
+            _mm256_castpd_ps(_mm512_extractf64x4_pd(_mm512_castps_pd(z), 1)),
+        )
+    };
+    let x = _mm256_add_ps(half(z0), half(z1));
+    let t0 = _mm_add_ps(_mm256_castps256_ps128(x), _mm256_extractf128_ps(x, 1));
+    let t1 = _mm_hadd_ps(t0, t0);
+    *c = _mm_cvtss_f32(_mm_hadd_ps(t1, t1));
+    while i < k {
+        *c += *a_row.add(i) * (*b_row.add(i));
+        i += 1;
+    }
+}
+
 #[target_feature(enable = "avx2")]
 pub(crate) unsafe fn vec_dot_f32(a_row: *const f32, b_row: *const f32, c: *mut f32, k: usize) {
+    if k >= STEP && is_x86_feature_detected!("avx512f") {
+        return vec_dot_f32_avx512(a_row, b_row, c, k);
+    }
     let mut sum = CurrentCpu::zero_array();
     let mut i = 0;
     while i + CurrentCpu::STEP <= k {

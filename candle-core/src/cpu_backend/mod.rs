@@ -1605,55 +1605,73 @@ impl Map2 for ConvTranspose2D<'_> {
             }
         }
 
+        // Kernel packed [k_y][k_x][c_out][c_in], so each dot reads it contiguous.
+        let k_row = p.c_out * p.c_in;
+        let mut k_pack = vec![T::zero(); p.k_h * p.k_w * k_row];
         for k_y in 0..p.k_h {
             for k_x in 0..p.k_w {
-                (0..p.c_out).into_par_iter().for_each(|dst_c_idx| {
-                    let k_cont = (0..p.c_in)
-                        .map(|c_in_idx| {
-                            k[c_in_idx * k_s0 + dst_c_idx * k_s1 + k_y * k_s2 + k_x * k_s3]
-                        })
-                        .collect::<Vec<_>>();
-                    for b_idx in 0..p.b_size {
-                        for inp_y in 0..p.i_h {
-                            for inp_x in 0..p.i_w {
-                                let out_x = inp_x * p.stride + k_x * p.dilation;
-                                let out_y = inp_y * p.stride + k_y * p.dilation;
-                                if out_x < p.padding || out_y < p.padding {
-                                    continue;
-                                }
-                                let out_x = out_x - p.padding;
-                                let out_y = out_y - p.padding;
-                                if out_x < out_w && out_y < out_h {
-                                    let inp_cont = &inp_cont
-                                        [b_idx * cont_s0 + inp_y * cont_s1 + inp_x * cont_s2..];
-                                    let dst_idx = b_idx * dst_s0
-                                        + out_y * dst_s2
-                                        + out_x * dst_s3
-                                        + dst_c_idx * dst_s1;
-                                    let mut d = T::zero();
-                                    unsafe {
-                                        T::vec_dot(
-                                            inp_cont.as_ptr(),
-                                            k_cont.as_ptr(),
-                                            &mut d,
-                                            p.c_in,
-                                        )
-                                    }
-                                    let dst_p = dst.as_ptr();
-                                    // Safety: dst_idx are uniques per dst_c_idx which is used to
-                                    // parallelise the different tasks so no two threads can try to
-                                    // write at the same location.
-                                    unsafe {
-                                        let ptr = dst_p.add(dst_idx) as *mut T;
-                                        *ptr += d
-                                    }
-                                }
-                            }
-                        }
+                let base = (k_y * p.k_w + k_x) * k_row;
+                for dst_c_idx in 0..p.c_out {
+                    for c_in_idx in 0..p.c_in {
+                        k_pack[base + dst_c_idx * p.c_in + c_in_idx] =
+                            k[c_in_idx * k_s0 + dst_c_idx * k_s1 + k_y * k_s2 + k_x * k_s3];
                     }
-                })
+                }
             }
         }
+
+        // One (batch, output row) per task: it reads at most k_h input rows and
+        // writes its own row of every output channel, all of which stay in
+        // cache, where a pass per (k_y, k_x, c_out) streamed the whole input.
+        // Every output element still receives the same dots in the same
+        // (k_y, k_x) order, so the result is bit-identical to that pass.
+        struct DstPtr<T>(*mut T);
+        unsafe impl<T> Sync for DstPtr<T> {}
+        let dst_p = DstPtr(dst.as_ptr() as *mut T);
+        (0..p.b_size * out_h).into_par_iter().for_each(|task| {
+            let dst_p = &dst_p;
+            let (b_idx, out_y) = (task / out_h, task % out_h);
+            for k_y in 0..p.k_h {
+                let Some(t) = (out_y + p.padding).checked_sub(k_y * p.dilation) else {
+                    continue;
+                };
+                if t % p.stride != 0 || t / p.stride >= p.i_h {
+                    continue;
+                }
+                let inp_y = t / p.stride;
+                let inp_row = &inp_cont[b_idx * cont_s0 + inp_y * cont_s1..][..cont_s1];
+                for k_x in 0..p.k_w {
+                    // inp_x with 0 <= inp_x * stride + k_x * dilation - padding < out_w.
+                    let off = k_x * p.dilation;
+                    let x_lo = if off >= p.padding { 0 } else { (p.padding - off).div_ceil(p.stride) };
+                    let x_hi = if out_w + p.padding > off {
+                        ((out_w + p.padding - off - 1) / p.stride + 1).min(p.i_w)
+                    } else {
+                        0
+                    };
+                    let k_base = (k_y * p.k_w + k_x) * k_row;
+                    for dst_c_idx in 0..p.c_out {
+                        let k_cont = &k_pack[k_base + dst_c_idx * p.c_in..][..p.c_in];
+                        let dst_row = b_idx * dst_s0 + dst_c_idx * dst_s1 + out_y * dst_s2;
+                        for inp_x in x_lo..x_hi {
+                            let out_x = inp_x * p.stride + off - p.padding;
+                            let mut d = T::zero();
+                            unsafe {
+                                T::vec_dot(
+                                    inp_row.as_ptr().add(inp_x * cont_s2),
+                                    k_cont.as_ptr(),
+                                    &mut d,
+                                    p.c_in,
+                                )
+                            }
+                            // Safety: (b_idx, out_y) is this task's alone, so no two
+                            // threads write the same element.
+                            unsafe { *dst_p.0.add(dst_row + out_x * dst_s3) += d }
+                        }
+                    }
+                }
+            }
+        });
         Ok(dst)
     }
 }
