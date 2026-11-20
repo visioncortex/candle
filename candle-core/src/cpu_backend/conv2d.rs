@@ -150,33 +150,6 @@ fn conv2d_tiled<T: WithDType + num_traits::Num + Copy + 'static>(
     // Output shape: [b_size, c_out, out_h, out_w].
     let dst = vec![T::zero(); p.b_size * p.c_out * out_h * out_w];
 
-    // Convert NCHW input to NHWC layout for tiled im2col.
-    let cont_s0 = p.i_h * p.i_w * p.c_in;
-    let cont_s1 = p.i_w * p.c_in;
-    let cont_s2 = p.c_in;
-    // One destination row (all w, all c) per rayon task; inside a row the
-    // channel loop is outermost so the source reads run along w (contiguous
-    // for NCHW) and the strided writes land in a row that fits the cache.
-    // Serial, this transpose was the single-thread bottleneck of large
-    // convolutions: a 105 MB cache-hostile gather per conv call.
-    let mut inp_cont = vec![T::zero(); p.b_size * p.c_in * p.i_h * p.i_w];
-    debug_assert_eq!(cont_s0, p.i_h * cont_s1);
-    if cont_s1 > 0 {
-        inp_cont
-            .par_chunks_mut(cont_s1)
-            .enumerate()
-            .for_each(|(row, dst_row)| {
-                let (b_idx, h_idx) = (row / p.i_h, row % p.i_h);
-                let src_row = b_idx * inp_s0 + h_idx * inp_s2;
-                for c_idx in 0..p.c_in {
-                    let src = src_row + c_idx * inp_s1;
-                    for w_idx in 0..p.i_w {
-                        dst_row[w_idx * cont_s2 + c_idx] = inp[src + w_idx * inp_s3];
-                    }
-                }
-            });
-    }
-
     // shape of k: [c_out, c_in, k_h, k_w]
     // strides of k: [k_s0, k_s1, k_s2, k_s3]
     // For matmul, we need flattened k in shape [c_out, k_h * k_w * c_in]
@@ -230,7 +203,7 @@ fn conv2d_tiled<T: WithDType + num_traits::Num + Copy + 'static>(
 
     // Process batches and tiles in parallel using rayon.
     (0..p.b_size).into_par_iter().try_for_each(|b_idx| {
-        let inp_offset = b_idx * cont_s0;
+        let inp_offset = b_idx * inp_s0;
         let out_batch_offset = b_idx * (p.c_out * out_h * out_w);
 
         let num_tiles = total_out_pixels.div_ceil(TILE_SIZE);
@@ -240,41 +213,62 @@ fn conv2d_tiled<T: WithDType + num_traits::Num + Copy + 'static>(
             let tile_end = (tile_start + TILE_SIZE).min(total_out_pixels);
             let tile_size = tile_end - tile_start;
 
-            // Precompute output coordinates.
-            // Used in both im2col extraction and writing output.
-            let out_coords: Vec<_> = (tile_start..tile_end)
-                .map(|idx| (idx / out_w, idx % out_w))
-                .collect();
+            // The tile is a run of output pixels in raster order: cut it into
+            // its pieces of output rows, (out_y, first out_x, end out_x, slot).
+            let mut segments = Vec::new();
+            let mut idx = tile_start;
+            while idx < tile_end {
+                let (out_y, x0) = (idx / out_w, idx % out_w);
+                let x1 = (x0 + tile_end - idx).min(out_w);
+                segments.push((out_y, x0, x1, idx - tile_start));
+                idx += x1 - x0;
+            }
 
-            // Build im2col tile: [k_size, tile_size]
-            // This represents the input patches needed for this tile of outputs
+            // Build im2col tile: [k_size, tile_size], rows ordered [kh][kw][c_in]
+            // as k_flat's columns are. Read straight from the strided input, one
+            // matrix row at a time: the writes are contiguous, and for a unit
+            // stride over a row-contiguous input so are the reads. Only copies,
+            // so the matrix, and with it the product, is what the pixel-by-pixel
+            // gather from an NHWC copy made.
             let mut col_tile = vec![T::zero(); k_size * tile_size];
-
-            for (tile_idx, (out_y, out_x)) in out_coords.iter().enumerate() {
-                // Extract the im2col patch for this output position
-                for c_in in 0..p.c_in {
-                    let mut patch_offset = c_in;
-                    for kh in 0..p.k_h {
-                        let in_y =
-                            (out_y * p.stride + kh * p.dilation) as isize - p.padding as isize;
-                        if in_y < 0 || in_y >= p.i_h as isize {
-                            // Padding: already zero
-                            patch_offset += p.c_in * p.k_w;
-                            continue;
-                        }
-                        for kw in 0..p.k_w {
-                            let in_x =
-                                (out_x * p.stride + kw * p.dilation) as isize - p.padding as isize;
-
-                            if in_x >= 0 && in_x < p.i_w as isize {
-                                let in_y = in_y as usize;
-                                let in_x = in_x as usize;
-                                let inp_idx = inp_offset + in_y * cont_s1 + in_x * cont_s2 + c_in;
-                                let col_idx = patch_offset * tile_size + tile_idx;
-                                col_tile[col_idx] = inp_cont[inp_idx];
+            for c_in in 0..p.c_in {
+                let inp_c = inp_offset + c_in * inp_s1;
+                for kh in 0..p.k_h {
+                    for kw in 0..p.k_w {
+                        let row = (kh * p.k_w + kw) * p.c_in + c_in;
+                        let col_row = &mut col_tile[row * tile_size..][..tile_size];
+                        // out_x with 0 <= out_x * stride + kw * dilation - padding < i_w.
+                        let off = kw * p.dilation;
+                        let x_lo = if off >= p.padding {
+                            0
+                        } else {
+                            (p.padding - off).div_ceil(p.stride)
+                        };
+                        let x_hi = if p.i_w + p.padding > off {
+                            (p.i_w + p.padding - off - 1) / p.stride + 1
+                        } else {
+                            0
+                        };
+                        for &(out_y, x0, x1, slot) in segments.iter() {
+                            let in_y = out_y * p.stride + kh * p.dilation;
+                            if in_y < p.padding || in_y - p.padding >= p.i_h {
+                                continue; // Padding: already zero
                             }
-                            // Move to next position (skip c_in channels)
-                            patch_offset += p.c_in;
+                            let (lo, hi) = (x0.max(x_lo), x1.min(x_hi));
+                            if lo >= hi {
+                                continue;
+                            }
+                            let src_row = inp_c + (in_y - p.padding) * inp_s2;
+                            let dst_seg = &mut col_row[slot + lo - x0..slot + hi - x0];
+                            if p.stride == 1 && inp_s3 == 1 {
+                                let src = src_row + lo + off - p.padding;
+                                dst_seg.copy_from_slice(&inp[src..src + (hi - lo)]);
+                            } else {
+                                for (d, out_x) in dst_seg.iter_mut().zip(lo..hi) {
+                                    let in_x = out_x * p.stride + off - p.padding;
+                                    *d = inp[src_row + in_x * inp_s3];
+                                }
+                            }
                         }
                     }
                 }
@@ -291,20 +285,21 @@ fn conv2d_tiled<T: WithDType + num_traits::Num + Copy + 'static>(
             // Perform matmul
             let result = matmul.f(&k_flat, &k_layout, &col_tile, &col_layout)?;
 
-            // Copy results to output: result is [c_out, tile_size]
-            for (tile_idx, (out_y, out_x)) in out_coords.iter().enumerate() {
-                let dst_base = out_batch_offset + out_y * out_w + out_x;
-
-                for c_out_idx in 0..p.c_out {
-                    let dst_idx = dst_base + c_out_idx * (out_h * out_w);
-                    let result_idx = c_out_idx * tile_size + tile_idx;
-                    // SAFETY: Each batch processes a distinct region of the output buffer.
-                    // Within each batch, tiles process non-overlapping output positions.
-                    // Therefore, no two threads will write to the same dst_idx.
-                    unsafe {
-                        let ptr = dst.as_ptr().add(dst_idx) as *mut T;
-                        *ptr = result[result_idx];
-                    }
+            // Copy results to output: result is [c_out, tile_size], and the
+            // tile's pixels are consecutive in each output channel's plane.
+            for c_out_idx in 0..p.c_out {
+                let dst_idx = out_batch_offset + c_out_idx * (out_h * out_w) + tile_start;
+                // Bounds-checked: the copy below trusts this slice's length.
+                let src = &result[c_out_idx * tile_size..][..tile_size];
+                // SAFETY: Each batch processes a distinct region of the output buffer.
+                // Within each batch, tiles process non-overlapping output positions.
+                // Therefore, no two threads will write to the same dst_idx.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        src.as_ptr(),
+                        dst.as_ptr().add(dst_idx) as *mut T,
+                        tile_size,
+                    );
                 }
             }
             Ok::<(), crate::Error>(())
