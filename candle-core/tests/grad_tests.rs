@@ -610,6 +610,47 @@ fn first_grad_contribution(device: &Device) -> Result<()> {
     Ok(())
 }
 
+/// The input of a nearest upsample may feed other ops too.  Its backward step used to
+/// overwrite the gradient those had already contributed.
+fn upsample_nearest_shared_input_grad(device: &Device) -> Result<()> {
+    // 2d: each input pixel reaches 4 outputs (weight 1) and the side branch (weight 3)
+    let x = Var::new(&[[[[1f32, 2.], [3., 4.]]]], device)?;
+    for swap in [false, true] {
+        let up = x.upsample_nearest2d(4, 4)?.sum_all()?;
+        let side = x.affine(3., 0.)?.sum_all()?;
+        let loss = if swap { (side + up)? } else { (up + side)? };
+        let grads = loss.backward()?;
+        let g = grads.get(&x).context("no grad for x")?;
+        assert_eq!(g.flatten_all()?.to_vec1::<f32>()?, [7., 7., 7., 7.]);
+    }
+    Ok(())
+}
+
+/// The same for the 1d upsample, on the cpu only: the rocm backend has no 1d upsample.
+#[test]
+fn upsample_nearest1d_shared_input_grad() -> Result<()> {
+    let device = &Device::Cpu;
+    // 2 outputs per input (weight 1), plus the side branch (weight 3)
+    let x = Var::new(&[[[1f32, 2., 3.]]], device)?;
+    for swap in [false, true] {
+        let up = x.upsample_nearest1d(6)?.sum_all()?;
+        let side = x.affine(3., 0.)?.sum_all()?;
+        let loss = if swap { (side + up)? } else { (up + side)? };
+        let grads = loss.backward()?;
+        let g = grads.get(&x).context("no grad for x")?;
+        assert_eq!(g.flatten_all()?.to_vec1::<f32>()?, [5., 5., 5.]);
+    }
+    Ok(())
+}
+
+test_device!(
+    upsample_nearest_shared_input_grad,
+    upsample_nearest_shared_input_grad_cpu,
+    upsample_nearest_shared_input_grad_gpu,
+    upsample_nearest_shared_input_grad_metal,
+    upsample_nearest_shared_input_grad_rocm
+);
+
 #[test]
 fn test_flip_backprop() -> Result<()> {
     let device = &Device::Cpu;

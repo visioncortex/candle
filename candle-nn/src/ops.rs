@@ -397,11 +397,27 @@ impl candle::ModuleT for Dropout {
     }
 }
 
+/// The dtype the norm gradients are computed in: half precision goes through f32,
+/// as the forward kernels do.
+fn norm_grad_dtype(dtype: DType) -> DType {
+    match dtype {
+        DType::F16 | DType::BF16 => DType::F32,
+        d => d,
+    }
+}
+
 struct SoftmaxLastDim;
 
 impl candle::CustomOp1 for SoftmaxLastDim {
     fn name(&self) -> &'static str {
         "softmax-last-dim"
+    }
+
+    /// With y = softmax(x) over the last dim: dL/dx = y * (g - sum(g * y)).
+    fn bwd(&self, _arg: &Tensor, res: &Tensor, grad_res: &Tensor) -> Result<Option<Tensor>> {
+        let y = res.detach();
+        let dot = grad_res.mul(&y)?.sum_keepdim(D::Minus1)?;
+        Ok(Some(y.mul(&grad_res.broadcast_sub(&dot)?)?))
     }
 
     #[cfg(feature = "vulkan")]
@@ -643,8 +659,10 @@ impl candle::CustomOp1 for SoftmaxLastDim {
     }
 }
 
+/// Softmax over the last dimension, as a single kernel on every backend.
+/// Differentiable: the backward step is `SoftmaxLastDim::bwd`.
 pub fn softmax_last_dim(xs: &Tensor) -> Result<Tensor> {
-    xs.apply_op1_no_bwd(&SoftmaxLastDim)
+    xs.apply_op1(SoftmaxLastDim)
 }
 
 #[derive(Debug, Clone)]
@@ -655,6 +673,33 @@ struct RmsNorm {
 impl candle::CustomOp2 for RmsNorm {
     fn name(&self) -> &'static str {
         "rms-norm"
+    }
+
+    /// With r = sqrt(mean(x^2) + eps), n = x / r and y = alpha * n:
+    /// dL/dalpha = sum(g * n), dL/dx = (ga - n * mean(ga * n)) / r where ga = g * alpha.
+    fn bwd(
+        &self,
+        arg1: &Tensor,
+        arg2: &Tensor,
+        _res: &Tensor,
+        grad_res: &Tensor,
+    ) -> Result<(Option<Tensor>, Option<Tensor>)> {
+        let dtype = arg1.dtype();
+        let internal = norm_grad_dtype(dtype);
+        let hidden = arg1.dim(D::Minus1)?;
+        let x = arg1.detach().to_dtype(internal)?;
+        let alpha = arg2.detach().to_dtype(internal)?;
+        let g = grad_res.to_dtype(internal)?;
+        let r = ((x.sqr()?.sum_keepdim(D::Minus1)? / hidden as f64)? + self.eps as f64)?.sqrt()?;
+        let n = x.broadcast_div(&r)?;
+        let grad_alpha = g.mul(&n)?.reshape(((), hidden))?.sum(0)?;
+        let ga = g.broadcast_mul(&alpha)?;
+        let mean = (ga.mul(&n)?.sum_keepdim(D::Minus1)? / hidden as f64)?;
+        let grad_x = ga.sub(&n.broadcast_mul(&mean)?)?.broadcast_div(&r)?;
+        Ok((
+            Some(grad_x.to_dtype(dtype)?),
+            Some(grad_alpha.to_dtype(arg2.dtype())?),
+        ))
     }
 
     #[cfg(feature = "vulkan")]
@@ -1015,7 +1060,7 @@ pub fn rms_norm(xs: &Tensor, alpha: &Tensor, eps: f32) -> Result<Tensor> {
             alpha.shape()
         )
     }
-    xs.apply_op2_no_bwd(alpha, &RmsNorm { eps })
+    xs.apply_op2(alpha, RmsNorm { eps })
 }
 
 #[derive(Debug, Clone)]
@@ -1026,6 +1071,43 @@ struct LayerNorm {
 impl candle::CustomOp3 for LayerNorm {
     fn name(&self) -> &'static str {
         "layer-norm"
+    }
+
+    /// With s = sqrt(var(x) + eps), n = (x - mean(x)) / s and y = alpha * n + beta:
+    /// dL/dbeta = sum(g), dL/dalpha = sum(g * n),
+    /// dL/dx = (ga - mean(ga) - n * mean(ga * n)) / s where ga = g * alpha.
+    fn bwd(
+        &self,
+        arg1: &Tensor,
+        arg2: &Tensor,
+        arg3: &Tensor,
+        _res: &Tensor,
+        grad_res: &Tensor,
+    ) -> Result<(Option<Tensor>, Option<Tensor>, Option<Tensor>)> {
+        let dtype = arg1.dtype();
+        let internal = norm_grad_dtype(dtype);
+        let hidden = arg1.dim(D::Minus1)?;
+        let x = arg1.detach().to_dtype(internal)?;
+        let alpha = arg2.detach().to_dtype(internal)?;
+        let g = grad_res.to_dtype(internal)?;
+        let centred = x.broadcast_sub(&(x.sum_keepdim(D::Minus1)? / hidden as f64)?)?;
+        let s = ((centred.sqr()?.sum_keepdim(D::Minus1)? / hidden as f64)? + self.eps as f64)?
+            .sqrt()?;
+        let n = centred.broadcast_div(&s)?;
+        let grad_beta = g.reshape(((), hidden))?.sum(0)?;
+        let grad_alpha = g.mul(&n)?.reshape(((), hidden))?.sum(0)?;
+        let ga = g.broadcast_mul(&alpha)?;
+        let mean_ga = (ga.sum_keepdim(D::Minus1)? / hidden as f64)?;
+        let mean_gan = (ga.mul(&n)?.sum_keepdim(D::Minus1)? / hidden as f64)?;
+        let grad_x = ga
+            .broadcast_sub(&mean_ga)?
+            .sub(&n.broadcast_mul(&mean_gan)?)?
+            .broadcast_div(&s)?;
+        Ok((
+            Some(grad_x.to_dtype(dtype)?),
+            Some(grad_alpha.to_dtype(arg2.dtype())?),
+            Some(grad_beta.to_dtype(arg3.dtype())?),
+        ))
     }
 
     fn cpu_fwd(
@@ -1404,7 +1486,7 @@ pub fn layer_norm(xs: &Tensor, alpha: &Tensor, beta: &Tensor, eps: f32) -> Resul
             beta.shape()
         )
     }
-    xs.apply_op3_no_bwd(alpha, beta, &LayerNorm { eps })
+    xs.apply_op3(alpha, beta, LayerNorm { eps })
 }
 
 // https://pytorch.org/docs/stable/generated/torch.nn.PixelShuffle.html
